@@ -40,12 +40,17 @@
     [R.as_of, 'snapshot date']
   ].map(function (s) { return '<div class="stat"><b>' + esc(s[0]) + '</b><span>' + esc(s[1]) + '</span></div>'; }).join('');
   $('method').innerHTML =
-    'Model <code>' + esc(R.model_version) + '</code>: implied value = TVL × <b>category multiple</b> × growth × maturity × breadth. ' +
+    'Model <code>' + esc(R.model_version) + '</code>: implied value = TVL × <b>effective category multiple</b> × growth × maturity × breadth × <b>quality</b>. ' +
     'The category multiple is not a guess: it is the median market-cap/TVL the snapshot itself records for protocols in that ' +
-    'category whose token already trades, shrunk toward the global median when a category has few traded peers. Growth uses the ' +
-    '7-day TVL change (clamped −50%…+100%, weight 0.6); maturity rewards time tracked with no token (saturating at 3 years); ' +
-    'breadth adds 3% per extra chain, capped at +15%. Every protocol below records no token in the snapshot; protocols whose ' +
-    'token already trades are never ranked — they sit under “Already trading” as the calibration set the multiples come from.';
+    'category whose token already trades, shrunk toward the global median when a category has few traded peers — and then ' +
+    'pulled toward that median again by the category\u2019s <b>evidence confidence</b>, graded from how many traded peers priced ' +
+    'it and how tightly they agree, so a barely-priced category cannot flood the top of the board. Quality discounts TVL in ' +
+    'free fall (and, gently, blow-off spikes) and credits a protocol\u2019s standing against its own category\u2019s median TVL. ' +
+    'Growth uses the 7-day TVL change (clamped −50%…+100%, weight 0.6); maturity rewards time tracked with no token ' +
+    '(saturating at 3 years); breadth adds 3% per extra chain, capped at +15%. Every protocol below records no token in the ' +
+    'snapshot; protocols whose token already trades are never ranked — they sit under “Already trading” as the calibration ' +
+    'set the multiples come from. Each detail view shows its evidence confidence and its risk flags, and its farm plan ' +
+    'reacts to them: falling TVL is farmed in tranches, a young protocol at starter size.';
 
   // Filter option lists, built from the data itself.
   var cats = {}, chains = {};
@@ -131,10 +136,16 @@
       '<div><span>7-day change</span><b>' + pct(r.change_7d) + '</b></div>' +
       '<div><span>Tracked for</span><b>' + ageText(r.age_days) + '</b></div>' +
       '<div><span>Chains</span><b>' + r.chains.length + '</b></div>' +
+      '<div><span>Evidence confidence</span><b>' + Math.round(r.confidence * 100) + '%</b></div>' +
+      '<div><span>Quality</span><b>×' + r.quality_multiplier.toFixed(2) + '</b></div>' +
       '</div>' +
+      (r.risks.length > 0
+        ? '<div class="risks">' + r.risks.map(function (x) { return '<span class="chip">' + esc(x) + '</span>'; }).join('') + '</div>'
+        : '<div class="risks"><span class="chip ok">No risk flags on its snapshot record</span></div>') +
       '<div class="formula">TVL <b>' + money(r.tvl_usd) + '</b> × category <b>×' + r.category_multiple.toFixed(2) + '</b> = ' + money(base) +
       '<br>× growth <b>×' + r.growth_multiplier.toFixed(2) + '</b> × maturity <b>×' + r.maturity_multiplier.toFixed(2) +
-      '</b> × breadth <b>×' + r.breadth_multiplier.toFixed(2) + '</b> = <span class="res">' + money(r.implied_value_usd) + '</span></div>' +
+      '</b> × breadth <b>×' + r.breadth_multiplier.toFixed(2) + '</b> × quality <b>×' + r.quality_multiplier.toFixed(2) +
+      '</b> = <span class="res">' + money(r.implied_value_usd) + '</span></div>' +
       '<p class="hint">Chains: ' + esc(r.chains.join(', ') || '—') + (r.listed_at ? ' · tracked since ' + esc(r.listed_at) : '') + '</p>' +
       '<h3>How to farm it</h3>' +
       '<ol class="steps">' + r.farm_steps.map(function (s) { return '<li>' + esc(s) + '</li>'; }).join('') + '</ol>' +
@@ -147,12 +158,14 @@
     '<h2>Where the multiples come from</h2>' +
     '<p>Each multiple below is read off the snapshot itself: for every protocol whose token already trades, market cap ÷ TVL is one ' +
     'observation. A category\u2019s multiple is its median observation, shrunk toward the global median (×' + R.global_multiple.toFixed(2) +
-    ') by its peer count and clamped to ×0.02…×3.00, so thin categories cannot mint giant values. A protocol whose category has no ' +
-    'traded peers is scored at the global median and marked with 0 peers in its detail view.</p>' +
-    '<table><thead><tr><th>Category</th><th>Traded peers</th><th>Raw median mcap/TVL</th><th>Multiple used</th></tr></thead><tbody>' +
+    ') by its peer count and clamped to ×0.02…×3.00, so thin categories cannot mint giant values. The confidence grade says how ' +
+    'far that evidence can be trusted — peer count plus how tightly the peers agree — and the multiple a protocol is scored ' +
+    'with is pulled from the category figure toward the global median by exactly that confidence. A protocol whose category has ' +
+    'no traded peers is scored at the global median and marked with 0 peers in its detail view.</p>' +
+    '<table><thead><tr><th>Category</th><th>Traded peers</th><th>Raw median mcap/TVL</th><th>Multiple (shrunk)</th><th>Confidence</th></tr></thead><tbody>' +
     R.multiples.map(function (m) {
       return '<tr><td>' + esc(m.category) + '</td><td class="num">' + m.peers + '</td><td class="num">×' + m.raw_median.toFixed(2) +
-        '</td><td class="num"><b>×' + m.multiple.toFixed(2) + '</b></td></tr>';
+        '</td><td class="num"><b>×' + m.multiple.toFixed(2) + '</b></td><td class="num">' + Math.round(m.confidence * 100) + '%</td></tr>';
     }).join('') + '</tbody></table>';
 
   // Already trading: kept apart from the board, shown as calibration.
