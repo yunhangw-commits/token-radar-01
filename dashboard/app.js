@@ -31,26 +31,34 @@
 
   // Header: the headline counts and the model, stated where a reader sees it.
   var totalImplied = R.rows.reduce(function (a, r) { return a + r.implied_value_usd; }, 0);
+  var totalEv = R.rows.reduce(function (a, r) { return a + r.ev_usd; }, 0);
+  var MC = R.model_card;
+  var maeGain = Math.round((1 - MC.cv_log_mae_size_curve / MC.cv_log_mae_median_method) * 1000) / 10;
   $('stats').innerHTML = [
     [R.board_size, 'protocols ranked'],
     [R.watchlist_size, 'watchlist covered'],
     [R.early_size, 'early finds'],
-    [money(totalImplied), 'total implied value'],
-    ['×' + R.global_multiple.toFixed(2), 'median market multiple'],
+    [money(totalEv), 'total expected value'],
+    ['−' + maeGain + '%', 'held-out valuation error vs median method'],
     [R.as_of, 'snapshot date']
   ].map(function (s) { return '<div class="stat"><b>' + esc(s[0]) + '</b><span>' + esc(s[1]) + '</span></div>'; }).join('');
   $('method').innerHTML =
-    'Model <code>' + esc(R.model_version) + '</code>: implied value = TVL × <b>effective category multiple</b> × growth × maturity × breadth × <b>quality</b>. ' +
-    'The category multiple is not a guess: it is the median market-cap/TVL the snapshot itself records for protocols in that ' +
-    'category whose token already trades, shrunk toward the global median when a category has few traded peers — and then ' +
-    'pulled toward that median again by the category\u2019s <b>evidence confidence</b>, graded from how many traded peers priced ' +
-    'it and how tightly they agree, so a barely-priced category cannot flood the top of the board. Quality discounts TVL in ' +
-    'free fall (and, gently, blow-off spikes) and credits a protocol\u2019s standing against its own category\u2019s median TVL. ' +
-    'Growth uses the 7-day TVL change (clamped −50%…+100%, weight 0.6); maturity rewards time tracked with no token ' +
-    '(saturating at 3 years); breadth adds 3% per extra chain, capped at +15%. Every protocol below records no token in the ' +
-    'snapshot; protocols whose token already trades are never ranked — they sit under “Already trading” as the calibration ' +
-    'set the multiples come from. Each detail view shows its evidence confidence and its risk flags, and its farm plan ' +
-    'reacts to them: falling TVL is farmed in tranches, a young protocol at starter size.';
+    'Model <code>' + esc(R.model_version) + '</code>, rebuilt on held-out evidence. Implied value = TVL × <b>size-curve multiple</b> × growth × maturity × breadth × <b>quality</b>; ' +
+    '<b>expected value (EV) = launch probability × implied value</b>. The multiple is not one number per category: it is a Huber-robust ' +
+    'regression of log(market cap ÷ TVL) on log TVL plus a shrunk category effect, fitted on the snapshot\u2019s ' + MC.traded_peers + ' traded peers. ' +
+    'Its size slope is <b>' + MC.size_slope.toFixed(2) + ' per decade of TVL</b> — the market pays a giant protocol far less per TVL dollar than a small one, ' +
+    'which a category median cannot express. The program re-measures itself on every run: on 5-fold held-out traded peers the curve\u2019s ' +
+    'log-MAE is <b>' + MC.cv_log_mae_size_curve.toFixed(4) + '</b> against the median method\u2019s <b>' + MC.cv_log_mae_median_method.toFixed(4) + '</b> (−' + maeGain + '%). ' +
+    'Launch probability comes from a logistic model over the whole snapshot (size, age, 7-day change, chains, category launch rate); its ' +
+    'out-of-fold AUC is <b>' + MC.launch_oof_auc.toFixed(4) + '</b> — real signal, honestly modest, because the snapshot carries no funding or social data. ' +
+    'Every EV rank carries a bootstrap interval (' + MC.bootstrap_b + ' seeded resamples) and a P(top 40), so a rank near the finals line shows its uncertainty. ' +
+    'Farm plans are priced, not promised: expected reward at a ' + Math.round(MC.alloc_pct * 100) + '% community allocation (' + Math.round(MC.alloc_sensitivity_pct * 100) + '% sensitivity), ' +
+    'minus gas and capital cost, per hour of work — and only <b>' + MC.farm_positive_alloc + ' of ' + R.board_size + '</b> plans price positive at the base allocation. ' +
+    'Quality still discounts TVL in free fall (and, gently, blow-off spikes) and credits standing against the category\u2019s median TVL; growth uses the ' +
+    '7-day change (clamped −50%…+100%, weight 0.6), maturity saturates at 3 years, breadth adds 3% per extra chain up to +15%. Every protocol below ' +
+    'records no token in the snapshot; traded protocols are never ranked — they sit under “Already trading” as the calibration set.';
+
+
 
   // Filter option lists, built from the data itself.
   var cats = {}, chains = {};
@@ -78,6 +86,9 @@
     });
     var key = {
       implied: function (r) { return r.implied_value_usd; },
+      ev: function (r) { return r.ev_usd; },
+      evhour: function (r) { return r.farm_ev_hour; },
+      launchp: function (r) { return r.launch_p; },
       tvl: function (r) { return r.tvl_usd; },
       growth: function (r) { return r.change_7d === null ? -1e9 : r.change_7d; },
       score: function (r) { return r.farm_score; },
@@ -103,6 +114,7 @@
         '<td class="num ' + g + '">' + pct(r.change_7d) + '</td>' +
         '<td class="num">×' + r.category_multiple.toFixed(2) + '</td>' +
         '<td class="implied">' + money(r.implied_value_usd) + '</td>' +
+        '<td class="num">' + money(r.ev_usd) + '<br><span class="pslug">EV #' + r.ev_rank + ' · p ' + Math.round(r.launch_p * 100) + '%</span></td>' +
         '<td><div class="score"><div class="bar"><i style="width:' + r.farm_score + '%"></i></div>' + r.farm_score + '</div></td>' +
         '</tr>';
     }).join('');
@@ -125,13 +137,23 @@
     state.selected = slug;
     if (pushHash) { try { history.replaceState(null, '', '#p/' + slug); } catch (e) { /* file URLs in some browsers */ } }
     var base = Math.round(r.tvl_usd * r.category_multiple);
+    var spanL = ((r.rank_p10 - 1) / R.board_size * 100).toFixed(1);
+    var spanW = Math.max(1.5, (r.rank_p90 - r.rank_p10 + 1) / R.board_size * 100).toFixed(1);
+    var markL = ((r.ev_rank - 1) / R.board_size * 100).toFixed(1);
+    var beText = r.farm_breakeven_x === null ? 'never at this size' : r.farm_breakeven_x.toFixed(1) + '×';
     $('detail').innerHTML =
       '<h2>' + esc(r.name) + '</h2>' +
-      '<div class="sub">#' + r.rank + ' of ' + R.board_size + ' · ' + esc(r.category || 'Uncategorised') + ' · records no token in the snapshot · ' +
+      '<div class="sub">#' + r.rank + ' of ' + R.board_size + ' by implied value · EV #' + r.ev_rank + ' · ' + esc(r.category || 'Uncategorised') + ' · records no token in the snapshot · ' +
       (r.watchlist ? 'on the watchlist' : 'early find below the $50M floor') + '</div>' +
       '<div class="kv">' +
+      '<div><span>Expected value</span><b>' + money(r.ev_usd) + '</b></div>' +
+      '<div><span>Launch probability</span><b>' + Math.round(r.launch_p * 100) + '%</b></div>' +
       '<div><span>Implied launch value</span><b>' + money(r.implied_value_usd) + '</b></div>' +
       '<div><span>Farm score</span><b>' + r.farm_score + ' / 100</b></div>' +
+      '<div><span>EV bear / bull</span><b>' + money(r.ev_bear_usd) + ' / ' + money(r.ev_bull_usd) + '</b></div>' +
+      '<div><span>P(EV top 40)</span><b>' + Math.round(r.p_top40 * 100) + '%</b></div>' +
+      '<div><span>Farm EV / hour</span><b>' + (r.farm_ev_hour < 0 ? '−$' + Math.abs(r.farm_ev_hour).toFixed(2) : '$' + r.farm_ev_hour.toFixed(2)) + '</b></div>' +
+      '<div><span>Break-even activity</span><b>' + beText + '</b></div>' +
       '<div><span>TVL</span><b>' + money(r.tvl_usd) + '</b></div>' +
       '<div><span>7-day change</span><b>' + pct(r.change_7d) + '</b></div>' +
       '<div><span>Tracked for</span><b>' + ageText(r.age_days) + '</b></div>' +
@@ -139,34 +161,47 @@
       '<div><span>Evidence confidence</span><b>' + Math.round(r.confidence * 100) + '%</b></div>' +
       '<div><span>Quality</span><b>×' + r.quality_multiplier.toFixed(2) + '</b></div>' +
       '</div>' +
+      '<div class="evbar" title="Bootstrap EV rank interval"><i class="span" style="left:' + spanL + '%;width:' + spanW + '%"></i><i class="mark" style="left:' + markL + '%"></i></div>' +
+      '<p class="hint">Bootstrap EV rank: median #' + r.rank_p50 + ', 10–90% interval #' + r.rank_p10 + '–#' + r.rank_p90 + ' of ' + R.board_size +
+      ' (' + MC.bootstrap_b + ' seeded resamples). Farm EV/hour at a ' + Math.round(MC.alloc_pct * 100) + '% community allocation; at ' + Math.round(MC.alloc_sensitivity_pct * 100) +
+      '% it is ' + (r.farm_ev_hour_sens < 0 ? '−$' + Math.abs(r.farm_ev_hour_sens).toFixed(2) : '$' + r.farm_ev_hour_sens.toFixed(2)) + '/hour on $' + r.farm_capital + ' of capital.</p>' +
       (r.risks.length > 0
         ? '<div class="risks">' + r.risks.map(function (x) { return '<span class="chip">' + esc(x) + '</span>'; }).join('') + '</div>'
         : '<div class="risks"><span class="chip ok">No risk flags on its snapshot record</span></div>') +
-      '<div class="formula">TVL <b>' + money(r.tvl_usd) + '</b> × category <b>×' + r.category_multiple.toFixed(2) + '</b> = ' + money(base) +
+      '<div class="formula">TVL <b>' + money(r.tvl_usd) + '</b> × size-curve <b>×' + r.category_multiple.toFixed(2) + '</b> = ' + money(base) +
       '<br>× growth <b>×' + r.growth_multiplier.toFixed(2) + '</b> × maturity <b>×' + r.maturity_multiplier.toFixed(2) +
       '</b> × breadth <b>×' + r.breadth_multiplier.toFixed(2) + '</b> × quality <b>×' + r.quality_multiplier.toFixed(2) +
-      '</b> = <span class="res">' + money(r.implied_value_usd) + '</span></div>' +
+      '</b> = ' + money(r.implied_value_usd) +
+      '<br>× launch probability <b>' + Math.round(r.launch_p * 100) + '%</b> = <span class="res">EV ' + money(r.ev_usd) + '</span></div>' +
       '<p class="hint">Chains: ' + esc(r.chains.join(', ') || '—') + (r.listed_at ? ' · tracked since ' + esc(r.listed_at) : '') + '</p>' +
       '<h3>How to farm it</h3>' +
       '<ol class="steps">' + r.farm_steps.map(function (s) { return '<li>' + esc(s) + '</li>'; }).join('') + '</ol>' +
-      '<p class="hint">Implied value is this radar\u2019s own claim from the snapshot\u2019s figures, not a prediction that a token will launch.</p>';
+      '<p class="hint">Implied value is this radar\u2019s own claim from the snapshot\u2019s figures, not a prediction that a token will launch; EV weighs it by the model\u2019s launch odds, and the interval shows how far that weighing could move.</p>';
     renderBoard();
   }
 
-  // The multiples table: the market evidence behind every implied value.
+  // The size curve: the market evidence behind every implied value, and the
+  // reason a giant protocol's multiple is a fraction of a small one's.
   $('multiples').innerHTML =
-    '<h2>Where the multiples come from</h2>' +
-    '<p>Each multiple below is read off the snapshot itself: for every protocol whose token already trades, market cap ÷ TVL is one ' +
-    'observation. A category\u2019s multiple is its median observation, shrunk toward the global median (×' + R.global_multiple.toFixed(2) +
-    ') by its peer count and clamped to ×0.02…×3.00, so thin categories cannot mint giant values. The confidence grade says how ' +
-    'far that evidence can be trusted — peer count plus how tightly the peers agree — and the multiple a protocol is scored ' +
-    'with is pulled from the category figure toward the global median by exactly that confidence. A protocol whose category has ' +
-    'no traded peers is scored at the global median and marked with 0 peers in its detail view.</p>' +
-    '<table><thead><tr><th>Category</th><th>Traded peers</th><th>Raw median mcap/TVL</th><th>Multiple (shrunk)</th><th>Confidence</th></tr></thead><tbody>' +
-    R.multiples.map(function (m) {
-      return '<tr><td>' + esc(m.category) + '</td><td class="num">' + m.peers + '</td><td class="num">×' + m.raw_median.toFixed(2) +
-        '</td><td class="num"><b>×' + m.multiple.toFixed(2) + '</b></td><td class="num">' + Math.round(m.confidence * 100) + '%</td></tr>';
-    }).join('') + '</tbody></table>';
+    '<h2>Where the multiples come from — the size curve</h2>' +
+    '<p>For every protocol whose token already trades, market cap ÷ TVL is one observation (' + MC.traded_peers + ' of them). radar-3 priced each ' +
+    'category at its median observation; radar-4 fits a Huber-robust regression of log(mcap/TVL) on log TVL plus a ridge-shrunk category ' +
+    'effect, because the observations themselves say size dominates: the fitted slope is <b>' + MC.size_slope.toFixed(2) + ' per decade of TVL</b>, ' +
+    'so a $1B protocol earns about a sixth of the multiple of a $10M one in the same category. On 5-fold held-out traded peers the ' +
+    'curve\u2019s log-MAE is <b>' + MC.cv_log_mae_size_curve.toFixed(4) + '</b> against the median method\u2019s <b>' + MC.cv_log_mae_median_method.toFixed(4) +
+    '</b> — the median method systematically overvalued giants (it priced the board\u2019s largest TVL at over 3× what the curve assigns). ' +
+    'Each protocol is scored at its category\u2019s curve value at its own TVL, clamped to ×0.02…×3.00; a category with no traded peers rides ' +
+    'the curve\u2019s centre line and is flagged in its detail view. The raw median stays in the table so the reader can see what the curve replaced.</p>' +
+    '<table><thead><tr><th>Category</th><th>Traded peers</th><th>Raw median mcap/TVL</th><th>Curve × at $10M</th><th>Curve × at $100M</th><th>Curve × at $1B</th></tr></thead><tbody>' +
+    R.size_curve.map(function (m) {
+      return '<tr><td>' + esc(m.category) + '</td><td class="num">' + m.peers + '</td><td class="num">×' + m.median_multiple.toFixed(2) +
+        '</td><td class="num">×' + m.at_10m.toFixed(2) + '</td><td class="num"><b>×' + m.at_100m.toFixed(2) + '</b></td><td class="num">×' + m.at_1b.toFixed(2) + '</td></tr>';
+    }).join('') + '</tbody></table>' +
+    '<p>Launch probability, the other half of EV, is a logistic model over all ' + R.board_size + ' board protocols\u2019 snapshot peers and the ' +
+    'traded set together — size, tracked age (with a missing-date indicator), 7-day change, chain count and the category\u2019s launch rate. ' +
+    'Out-of-fold AUC <b>' + MC.launch_oof_auc.toFixed(4) + '</b>: the snapshot\u2019s fields separate launched from unlaunched only modestly, and the ' +
+    'dashboard prints that number rather than dressing the odds up. EV ranks are bootstrapped (' + MC.bootstrap_b + ' resamples, fixed seed): ' +
+    'peers resampled for the curve, the full snapshot for the odds, both refitted and the board re-ranked each time.</p>';
 
   // Already trading: kept apart from the board, shown as calibration.
   $('live').innerHTML =
@@ -186,8 +221,13 @@
     '<b>Data:</b> ' + esc(R.source) + ' · snapshot as of ' + esc(R.as_of) + ', floor ' + money(R.floor_usd) + '. ' +
     '<b>Reading the board:</b> “records no token” is what the snapshot says, not proof a token does not exist; a wrapped, staked or ' +
     'bridged product of a traded token is never treated as a launch candidate. Farm plans assume one wallet per protocol and small ' +
-    'positions; costs are estimates in USD. Model ' + esc(R.model_version) + ', computed by the program from the snapshot alone — ' +
-    're-run it on a newer snapshot and the board, the multiples and the plans rebuild themselves.';
+    'positions; costs are estimates in USD. Farm pricing assumes a ' + Math.round(MC.alloc_pct * 100) + '% community allocation of implied value (' +
+    Math.round(MC.alloc_sensitivity_pct * 100) + '% sensitivity), weekly actions weighing ' + R.model.activity_weight + '× passive capital against ' +
+    Math.round(R.model.participation * 100) + '% of TVL competing, gas per the plan\u2019s tiers plus $2 a week, capital charged at ' +
+    Math.round(R.model.capital_cost_rate * 100) + '% a year, and 30 minutes of setup plus 15 minutes a week of the farmer\u2019s time; change any of ' +
+    'those and the prices move, which is why the break-even activity multiplier is printed next to every plan. Model ' + esc(R.model_version) +
+    ', computed by the program from the snapshot alone — re-run it on a newer snapshot and the board, the curve, the odds, the intervals ' +
+    'and the plans rebuild themselves.';
 
   // Controls and hash routes: #p/<slug> opens a detail, #f/<category> filters.
   $('q').addEventListener('input', function () { state.q = this.value.trim().toLowerCase(); renderBoard(); });

@@ -35,6 +35,9 @@
     <label>Sort by
       <select id="sort">
         <option value="implied">Implied value</option>
+        <option value="ev">Expected value (EV)</option>
+        <option value="evhour">Farm EV per hour</option>
+        <option value="launchp">Launch probability</option>
         <option value="tvl">TVL</option>
         <option value="growth">7-day growth</option>
         <option value="score">Farm score</option>
@@ -48,7 +51,7 @@
       <table>
         <thead><tr>
           <th>#</th><th>Protocol</th><th>Category</th><th>TVL</th><th>7d</th>
-          <th>Cat. ×</th><th>Implied value</th><th>Farm score</th>
+          <th>Curve ×</th><th>Implied value</th><th>EV (p × value)</th><th>Farm score</th>
         </tr></thead>
         <tbody id="rows"></tbody>
       </table>
