@@ -122,7 +122,7 @@ states its cost and how long it takes.
 - `vendor/makefun-board.ts` — the kit's dossier library, byte for byte
 - `dashboard/` — the static page (board, detail view, filters, multiples
   table, live-token calibration table); renders with no network
-- `screenshots/` — the board, a detail view and a filtered view
+- `screenshots/` — the board, a detail view, the expected-value ranking and the size-curve evidence panel
 
 ## License
 
